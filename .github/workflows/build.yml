@@ -1,54 +1,165 @@
-name: Build adios.ko (android16-6.12)
+name: Build adios.ko (Galaxy A24 / 6.12.69 / r536225)
 
 on:
-  workflow_dispatch:
   push:
+    branches: ['main']
     paths:
       - 'adios.c'
       - 'Makefile'
+      - 'a24_kernel.config'
       - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      kernel_release:
+        description: "Exact uname -r of the phone"
+        required: false
+        default: "6.12.69-android16-6-abA245FXXSEGZK2-4k"
+      manifest_branch:
+        description: "AOSP kernel manifest branch"
+        required: false
+        default: "common-android16-6.12"
+      clang_version:
+        description: "AOSP prebuilt clang dir name"
+        required: false
+        default: "r536225"
+      refresh_symvers:
+        description: "Ignore cached Module.symvers and rebuild vmlinux"
+        type: boolean
+        required: false
+        default: false
+
+env:
+  GKI_MANIFEST_URL: https://android.googlesource.com/kernel/manifest
+  GKI_MANIFEST_BRANCH: ${{ inputs.manifest_branch || 'common-android16-6.12' }}
+  KERNEL_RELEASE: ${{ inputs.kernel_release || '6.12.69-android16-6-abA245FXXSEGZK2-4k' }}
+  CLANG_VERSION: ${{ inputs.clang_version || 'r536225' }}
+  KERNEL_CONFIG: a24_kernel.config
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     steps:
-      - name: Checkout repository
+      - name: Checkout adios-a24-scheduler
         uses: actions/checkout@v4
+        with:
+          path: adios-a24-scheduler
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential flex libelf-dev libdw-dev libssl-dev \
-            libncurses-dev zlib1g-dev libzstd-dev pkg-config \
-            cpio pahole python3 git \
-            clang lld llvm
+            bc bison flex libssl-dev libelf-dev libdw-dev libncurses-dev \
+            dwarves lz4 zstd cpio rsync python3 binutils
 
-      - name: Clone Android GKI kernel (android16-6.12)
+      - name: Install repo tool
         run: |
-          git clone --depth=1 -b android16-6.12 \
-            https://android.googlesource.com/kernel/common.git kernel
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo > /tmp/repo
+          chmod +x /tmp/repo
+          sudo mv /tmp/repo /usr/local/bin/repo
 
-      - name: Prepare kernel headers
+      - name: Sync GKI common kernel + prebuilts
         run: |
-          cd kernel
-          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" gki_defconfig
-          ./scripts/config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
-          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" olddefconfig
-          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" -j$(nproc) modules_prepare
+          mkdir -p ~/OSS && cd ~/OSS
+          git config --global user.email "ci@example.com"
+          git config --global user.name "ci"
+          repo init --no-repo-verify \
+            -u "$GKI_MANIFEST_URL" -b "$GKI_MANIFEST_BRANCH" \
+            --repo-rev=main --depth=1
+          repo sync -j"$(nproc)" --no-tags --no-clone-bundle --current-branch -f
+          grep -m1 -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' ~/OSS/common/Makefile || true
+
+      - name: Locate clang prebuilt
+        run: |
+          CLANG_DIR=$(find "$HOME/OSS/prebuilts" -maxdepth 6 -type d \
+            -name "clang-${CLANG_VERSION}" -path "*linux-x86*" 2>/dev/null | head -1)
+          if [ -z "$CLANG_DIR" ]; then
+            CLANG_DIR=$(find "$HOME/OSS/prebuilts" -maxdepth 6 -type d \
+              -name 'clang-r*' -path '*linux-x86*' 2>/dev/null | sort -V | tail -1)
+            echo "::warning::clang-${CLANG_VERSION} not found; falling back to $CLANG_DIR"
+          fi
+          [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::No usable clang under $CLANG_DIR"; exit 1; }
+          echo "CLANG_BIN=$CLANG_DIR/bin" >> "$GITHUB_ENV"
+          echo "PATH=$CLANG_DIR/bin:$PATH" >> "$GITHUB_ENV"
+          "$CLANG_DIR/bin/clang" --version | head -1
+
+      - name: Restore cached Module.symvers
+        id: symvers
+        if: ${{ !(inputs.refresh_symvers) }}
+        uses: actions/cache@v4
+        with:
+          path: ~/symvers
+          key: symvers-${{ env.GKI_MANIFEST_BRANCH }}-${{ hashFiles('adios-a24-scheduler/a24_kernel.config') }}-v1
+
+      - name: Configure kernel from A24 config
+        run: |
+          cd ~/OSS/common
+          cp "$GITHUB_WORKSPACE/adios-a24-scheduler/$KERNEL_CONFIG" .config
+          scripts/config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES \
+            --disable RUST --disable TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST "" \
+            --disable MODULE_SIG --disable MODULE_SIG_FORCE --set-str LOCALVERSION "-4k"
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          for k in CONFIG_MODVERSIONS CONFIG_CFI_CLANG CONFIG_GENDWARFKSYMS CONFIG_PREEMPT CONFIG_MODULE_UNLOAD; do
+            grep -E "^$k=" .config || echo "::warning::$k not enabled after olddefconfig"
+          done
+
+      - name: Build vmlinux to obtain Module.symvers (cached afterwards)
+        if: ${{ steps.symvers.outputs.cache-hit != 'true' }}
+        run: |
+          cd ~/OSS/common
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" vmlinux
+          mkdir -p ~/symvers
+          if [ -f Module.symvers ]; then cp Module.symvers ~/symvers/Module.symvers
+          elif [ -f vmlinux.symvers ]; then cp vmlinux.symvers ~/symvers/Module.symvers
+          else echo "::error::No Module.symvers/vmlinux.symvers produced"; exit 1; fi
+          wc -l ~/symvers/Module.symvers
+
+      - name: modules_prepare + install Module.symvers
+        run: |
+          cd ~/OSS/common
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" modules_prepare
+          cp ~/symvers/Module.symvers Module.symvers
+          for s in elv_register elv_unregister elevator_alloc blk_stat_enable_accounting blk_mq_sched_try_merge elv_rqhash_add; do
+            grep -P "\t$s\t" Module.symvers || echo "::warning::$s missing from Module.symvers"
+          done
+
+      - name: Force vermagic release to A24 uname -r
+        run: |
+          cd ~/OSS/common
+          printf '%s\n' "$KERNEL_RELEASE" > include/config/kernel.release
+          printf '#define UTS_RELEASE "%s"\n' "$KERNEL_RELEASE" > include/generated/utsrelease.h
+          cat include/generated/utsrelease.h
 
       - name: Build adios.ko
         run: |
-          make -C kernel ARCH=arm64 LLVM=1 \
-            LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" \
-            KDIR="$GITHUB_WORKSPACE/kernel" \
-            M="$GITHUB_WORKSPACE" \
-            KBUILD_MODPOST_WARN=1 \
+          make -C "$HOME/OSS/common" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KDIR="$HOME/OSS/common" \
+            M="$GITHUB_WORKSPACE/adios-a24-scheduler" \
             modules
-          ls -lh "$GITHUB_WORKSPACE/adios.ko"
+
+      - name: Verify output
+        working-directory: adios-a24-scheduler
+        run: |
+          test -f adios.ko
+          ls -lh adios.ko
+          VM=$(strings adios.ko | grep '^vermagic=' | head -1)
+          echo "$VM" | tee build-info.txt
+          echo "expected release: $KERNEL_RELEASE" | tee -a build-info.txt
+          case "$VM" in
+            "vermagic=$KERNEL_RELEASE "*) echo "vermagic matches A24!" ;;
+            *) echo "::error::vermagic mismatch"; exit 1 ;;
+          esac
 
       - name: Upload adios.ko artifact
         uses: actions/upload-artifact@v4
         with:
           name: adios-ko
-          path: adios.ko
+          path: |
+            adios-a24-scheduler/adios.ko
+            adios-a24-scheduler/build-info.txt
