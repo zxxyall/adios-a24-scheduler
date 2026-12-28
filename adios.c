@@ -13,7 +13,6 @@
 #include <linux/module.h>
 #include <linux/rbtree.h>
 #include <linux/sbitmap.h>
-#include <linux/mempool.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/percpu.h>
@@ -277,7 +276,6 @@ struct adios_data {
 	struct adios_pcpu_completion __percpu *pcpu_completion;
 
 	struct kmem_cache *rq_data_cache;
-	mempool_t *rq_data_pool;
 	struct kmem_cache *dl_group_pool;
 
 	struct request_queue *queue;
@@ -1005,8 +1003,11 @@ static void adios_prepare_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 	struct adios_rq_data *rd;
 
-	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
-	memset(rd, 0, sizeof(*rd));
+	rd = kmem_cache_zalloc(ad->rq_data_cache, GFP_ATOMIC);
+	if (unlikely(!rd)) {
+		rq->elv.priv[0] = NULL;
+		return;
+	}
 	rd->rq = rq;
 	rq->elv.priv[0] = rd;
 }
@@ -1381,7 +1382,8 @@ static void adios_completed_request(struct request *rq, u64 now) {
 
 	latency_model_input(ad, &ad->latency_model[optype],
 		rd->block_size, latency, rd->pred_lat, weight);
-	timer_reduce(&ad->update_timer, jiffies + msecs_to_jiffies(100));
+	if (!timer_pending(&ad->update_timer))
+		mod_timer(&ad->update_timer, jiffies + msecs_to_jiffies(100));
 }
 
 // Clean up after a request is finished
@@ -1389,8 +1391,8 @@ static void adios_finish_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 
 	if (rq->elv.priv[0]) {
-		// Free adios_rq_data back to the memory pool
-		mempool_free(get_rq_data(rq), ad->rq_data_pool);
+		// Free adios_rq_data back to the slab cache
+		kmem_cache_free(ad->rq_data_cache, get_rq_data(rq));
 		rq->elv.priv[0] = NULL;
 	}
 }
@@ -1436,20 +1438,13 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		goto free_ad;
 	}
 
-	ad->rq_data_pool = mempool_create_slab_pool(
-						q->nr_requests, ad->rq_data_cache);
-	if (!ad->rq_data_pool) {
-		pr_err("adios: Failed to create rq_data_pool\n");
-		goto destroy_rq_data_cache;
-	}
-
 	/* Create a memory pool for dl_group */
 	ad->dl_group_pool = kmem_cache_create("dl_group_pool",
 						sizeof(struct dl_group),
 						0, SLAB_HWCACHE_ALIGN, NULL);
 	if (!ad->dl_group_pool) {
 		pr_err("adios: Failed to create dl_group_pool\n");
-		goto destroy_rq_data_pool;
+		goto destroy_rq_data_cache;
 	}
 
 	for (int i = 0; i < ADIOS_PQ_LEVELS; i++)
@@ -1537,7 +1532,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	timer_setup(&ad->update_timer, update_timer_callback, 0);
 
 	/* We dispatch from request queue wide instead of hw queue */
-	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
+	set_bit(QUEUE_FLAG_SQ_SCHED, &q->queue_flags);
 
 	ad->queue = q;
 	blk_stat_enable_accounting(q);
@@ -1558,8 +1553,6 @@ free_aggr_buckets:
 	kfree(ad->aggr_buckets);
 destroy_dl_group_pool:
 	kmem_cache_destroy(ad->dl_group_pool);
-destroy_rq_data_pool:
-	mempool_destroy(ad->rq_data_pool);
 destroy_rq_data_cache:
 	kmem_cache_destroy(ad->rq_data_cache);
 free_ad:
@@ -1594,7 +1587,6 @@ static void adios_exit_sched(struct elevator_queue *e) {
 	free_percpu(ad->pcpu_completion);
 	kfree(ad->aggr_buckets);
 
-	mempool_destroy(ad->rq_data_pool);
 	kmem_cache_destroy(ad->rq_data_cache);
 
 	if (ad->dl_group_pool)
