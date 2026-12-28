@@ -20,7 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential flex libelf-dev libssl-dev \
-            libncurses-dev cpio pahole python3 git \
+            libncurses-dev zlib1g-dev libzstd-dev pkg-config \
+            cpio pahole python3 git \
             clang lld llvm
 
       - name: Clone Android GKI kernel (android16-6.12)
@@ -32,6 +33,8 @@ jobs:
         run: |
           cd kernel
           make ARCH=arm64 LLVM=1 gki_defconfig
+          ./scripts/config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
+          make ARCH=arm64 LLVM=1 olddefconfig
           make ARCH=arm64 LLVM=1 -j$(nproc) modules_prepare
 
       - name: Build adios.ko
