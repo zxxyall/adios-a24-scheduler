@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential flex libelf-dev libssl-dev \
+            bc bison build-essential flex libelf-dev libdw-dev libssl-dev \
             libncurses-dev zlib1g-dev libzstd-dev pkg-config \
             cpio pahole python3 git \
             clang lld llvm
