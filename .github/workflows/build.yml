@@ -32,14 +32,15 @@ jobs:
       - name: Prepare kernel headers
         run: |
           cd kernel
-          make ARCH=arm64 LLVM=1 gki_defconfig
+          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" gki_defconfig
           ./scripts/config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
-          make ARCH=arm64 LLVM=1 olddefconfig
-          make ARCH=arm64 LLVM=1 -j$(nproc) modules_prepare
+          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" olddefconfig
+          make ARCH=arm64 LLVM=1 LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" -j$(nproc) modules_prepare
 
       - name: Build adios.ko
         run: |
           make -C kernel ARCH=arm64 LLVM=1 \
+            LOCALVERSION="-android16-6-abA245FXXSEGZK2-4k" \
             KDIR="$GITHUB_WORKSPACE/kernel" \
             M="$GITHUB_WORKSPACE" \
             KBUILD_MODPOST_WARN=1 \
