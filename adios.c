@@ -104,8 +104,7 @@ static int __init adios_resolve_symbols(void)
 	int ret = register_kprobe(&kp);
 
 	if (ret) {
-		pr_err("adios: kprobe blk_mq_run_hw_queues failed: %d
-", ret);
+		pr_err("adios: kprobe blk_mq_run_hw_queues failed: %d\n", ret);
 		return ret;
 	}
 	adios_run_hw_queues = (adios_run_hw_queues_fn)kp.addr;
