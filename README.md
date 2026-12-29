@@ -4,7 +4,7 @@ Out-of-tree **ADIOS 3.3.0** (Adaptive Deadline I/O Scheduler) kernel module pack
 
 ## Tested Firmware
 - Kernel: `6.12.69-android16-6-abA245FXXSEGZK2-4k`
-- Tested on: `SM-A245F` (Android 17 / One UI 9)
+- Tested on: `SM-A245F` (Android 17 / One UI 9, KernelSU Temproot)
 
 `customize.sh` checks `uname -r` before installing and aborts on mismatched kernels to avoid crashes or bootloops.
 
