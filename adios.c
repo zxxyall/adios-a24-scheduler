@@ -45,6 +45,7 @@
 #include <linux/init.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
+#include <linux/kprobes.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
@@ -60,6 +61,57 @@
 #include "blk-cgroup.h"
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
+
+/*
+ * A24 6.12.69 CRC compatibility helpers:
+ * - Pure 64-bit overflow-safe adios_muldiv (no external symbol)
+ * - sysfs_emit_at replaced via sprintf (verified CRC in device modules)
+ * - blk_mq_run_hw_queues resolved via kprobe (exact KCFI signature)
+ */
+static inline u64 adios_muldiv(u64 a, u64 b, u64 c)
+{
+	unsigned __int128 prod;
+	u64 res = 0, r = 0;
+	int i;
+
+	if (!c)
+		return 0;
+	prod = (unsigned __int128)a * b;
+	if (prod <= (unsigned __int128)~0ULL)
+		return div64_u64((u64)prod, c);
+	for (i = 127; i >= 0; i--) {
+		u64 bit = (u64)((prod >> i) & 1);
+		bool carry = (r >> 63) != 0;
+
+		r = (r << 1) | bit;
+		if (carry || r >= c) {
+			r -= c;
+			if (i < 64)
+				res |= 1ULL << i;
+			else
+				return ~0ULL;
+		}
+	}
+	return res;
+}
+
+typedef void (*adios_run_hw_queues_fn)(struct request_queue *q, bool async);
+static adios_run_hw_queues_fn adios_run_hw_queues;
+
+static int __init adios_resolve_symbols(void)
+{
+	struct kprobe kp = { .symbol_name = "blk_mq_run_hw_queues" };
+	int ret = register_kprobe(&kp);
+
+	if (ret) {
+		pr_err("adios: kprobe blk_mq_run_hw_queues failed: %d
+", ret);
+		return ret;
+	}
+	adios_run_hw_queues = (adios_run_hw_queues_fn)kp.addr;
+	unregister_kprobe(&kp);
+	return adios_run_hw_queues ? 0 : -ENOENT;
+}
 
 #define ADIOS_VERSION "4.0.0-rc1"
 
@@ -658,10 +710,10 @@ static void adios_fit(struct adios_model *m)
 	s->xx += (d.xx << ADIOS_FIT_FRAC) - (s->xx >> ADIOS_FIT_SHIFT);
 	s->xy += (d.xy << ADIOS_FIT_FRAC) - (s->xy >> ADIOS_FIT_SHIFT);
 
-	mx = mul_u64_u64_div_u64(s->x, 1 << 8, s->n);	/* pages, 8 frac bits */
+	mx = adios_muldiv(s->x, 1 << 8, s->n);	/* pages, 8 frac bits */
 	my = div64_u64(s->y, s->n);			/* ns */
-	vxx = mul_u64_u64_div_u64(s->xx, 1 << 16, s->n);	/* 16 frac bits */
-	exy = mul_u64_u64_div_u64(s->xy, 1 << 8, s->n);	/* 8 frac bits */
+	vxx = adios_muldiv(s->xx, 1 << 16, s->n);	/* 16 frac bits */
+	exy = adios_muldiv(s->xy, 1 << 8, s->n);	/* 8 frac bits */
 
 	slope = m->slope;
 	/*
@@ -669,7 +721,7 @@ static void adios_fit(struct adios_model *m)
 	 * the old one and let the base absorb the mean.
 	 */
 	if (vxx > mx * mx + (mx * mx >> 6) && exy > mx * my)
-		slope = mul_u64_u64_div_u64(exy - mx * my, 1 << 16,
+		slope = adios_muldiv(exy - mx * my, 1 << 16,
 					    vxx - mx * mx);
 	if (((slope * mx) >> 16) > my)
 		slope = div64_u64(my << 16, max_t(u64, mx, 1));
@@ -882,7 +934,8 @@ static void adios_kick(struct adios_data *ad)
 {
 	if (ad->held) {
 		ad->held = false;
-		blk_mq_run_hw_queues(ad->q, true);
+		if (adios_run_hw_queues)
+			adios_run_hw_queues(ad->q, true);
 	}
 }
 
@@ -1542,7 +1595,7 @@ static ssize_t adios_model_show(struct elevator_queue *e, char *page)
 		for (int k = 0; k < 2; k++) {
 			const struct adios_model *m = &ad->model[op][k];
 
-			len += sysfs_emit_at(page, len,
+			len += sprintf(page + len,
 					     "%-7s %-5s base %llu ns, slope %llu ns/page%s\n",
 					     name[op], k ? "among" : "alone",
 					     m->base, m->slope >> 8,
@@ -1553,13 +1606,13 @@ static ssize_t adios_model_show(struct elevator_queue *e, char *page)
 	for (int op = 0; op < ADIOS_OPS; op++) {
 		if (!ad->model[op][0].sums.n && !ad->model[op][1].sums.n)
 			continue;
-		len += sysfs_emit_at(page, len, "%-7s level %lld ns, seek",
+		len += sprintf(page + len, "%-7s level %lld ns, seek",
 				     name[op], ad->level[op]);
 		for (int b = 0; b < ADIOS_SEEKS; b++)
-			len += sysfs_emit_at(page, len, " %lld", ad->seek[op][b]);
-		len += sysfs_emit_at(page, len, " ns\n");
+			len += sprintf(page + len, " %lld", ad->seek[op][b]);
+		len += sprintf(page + len, " ns\n");
 	}
-	len += sysfs_emit_at(page, len,
+	len += sprintf(page + len,
 			     "after a read: a read loses %lld ns, a write %lld ns\n"
 			     "after a write: a read loses %lld ns, a write %lld ns\n"
 			     "a read costs others %lld ns, anything else %lld ns\n",
@@ -1601,7 +1654,9 @@ static ssize_t adios_flows_show(struct elevator_queue *e, char *page)
 
 			if (!f->queued && !f->flight && !f->idle_since)
 				continue;
-			len += sysfs_emit_at(page, len,
+			if (len >= PAGE_SIZE - 256)
+				break;
+			len += sprintf(page + len,
 					     "%-4s %2d weight %u queued %u flight %u behind %lld think %u predicted/measured %llu/1000%s\n",
 					     name[cls], i, f->weight, f->queued,
 					     f->flight,
@@ -1664,6 +1719,9 @@ static int __init adios_init(void)
 
 	pr_info("Adaptive Deadline I/O Scheduler %s by Masahito Suzuki\n",
 		ADIOS_VERSION);
+	ret = adios_resolve_symbols();
+	if (ret)
+		return ret;
 	adios_policy_register();
 	ret = elv_register(&adios_sched);
 	if (ret)
