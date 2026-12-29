@@ -1151,8 +1151,12 @@ static inline enum adios_class adios_class(unsigned int ioprio)
  */
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data)
 {
-	struct adios_data *ad = data->q->elevator->elevator_data;
-	enum adios_class cls = adios_class(get_current_ioprio());
+	struct adios_data *ad;
+	enum adios_class cls = ADIOS_BE;
+
+	if (!data || !data->q || !data->q->elevator || !data->q->elevator->elevator_data)
+		return;
+	ad = data->q->elevator->elevator_data;
 	const struct adios_flow *f = &ad->flows[cls][adios_submitter()];
 	unsigned int others = READ_ONCE(ad->busy[ADIOS_RT]) +
 			      READ_ONCE(ad->busy[ADIOS_BE]);
@@ -1219,7 +1223,7 @@ static void adios_prepare_request(struct request *rq)
 static void adios_classify(struct adios_data *ad, struct request *rq)
 {
 	struct adios_rq *ar = adios_rq(rq);
-	unsigned int prio = req_get_ioprio(rq);
+	unsigned int prio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, IOPRIO_BE_NORM);
 	unsigned int level = IOPRIO_PRIO_LEVEL(prio), weight, cg_weight;
 	int cgid = 0;
 	struct adios_flow *f;
