@@ -43,6 +43,7 @@
 #include <linux/hash.h>
 #include <linux/hrtimer.h>
 #include <linux/init.h>
+#include <linux/iocontext.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
@@ -1140,6 +1141,26 @@ static inline enum adios_class adios_class(unsigned int ioprio)
 	}
 }
 
+static inline unsigned short adios_task_ioprio(void)
+{
+	struct io_context *ioc;
+	unsigned short prio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, IOPRIO_BE_NORM);
+
+	ioc = READ_ONCE(current->io_context);
+	if (ioc && READ_ONCE(ioc->ioprio))
+		prio = READ_ONCE(ioc->ioprio);
+	return prio;
+}
+
+static inline unsigned short adios_get_ioprio(struct request *rq)
+{
+	if (rq && rq->ioprio)
+		return rq->ioprio;
+	if (rq && rq->bio && rq->bio->bi_ioprio)
+		return rq->bio->bi_ioprio;
+	return adios_task_ioprio();
+}
+
 /*
  * Requests wait for a tag before they ever get here, and whoever holds
  * the tags decides who is seen. So no flow may keep more requests waiting
@@ -1152,7 +1173,7 @@ static inline enum adios_class adios_class(unsigned int ioprio)
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data)
 {
 	struct adios_data *ad;
-	enum adios_class cls = ADIOS_BE;
+	enum adios_class cls = adios_class(adios_task_ioprio());
 
 	if (!data || !data->q || !data->q->elevator || !data->q->elevator->elevator_data)
 		return;
@@ -1223,7 +1244,7 @@ static void adios_prepare_request(struct request *rq)
 static void adios_classify(struct adios_data *ad, struct request *rq)
 {
 	struct adios_rq *ar = adios_rq(rq);
-	unsigned int prio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, IOPRIO_BE_NORM);
+	unsigned int prio = adios_get_ioprio(rq);
 	unsigned int level = IOPRIO_PRIO_LEVEL(prio), weight, cg_weight;
 	int cgid = 0;
 	struct adios_flow *f;
