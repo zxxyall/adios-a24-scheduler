@@ -1154,8 +1154,6 @@ static inline unsigned short adios_task_ioprio(void)
 
 static inline unsigned short adios_get_ioprio(struct request *rq)
 {
-	if (rq && rq->ioprio)
-		return rq->ioprio;
 	if (rq && rq->bio && rq->bio->bi_ioprio)
 		return rq->bio->bi_ioprio;
 	return adios_task_ioprio();
