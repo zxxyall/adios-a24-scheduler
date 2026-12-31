@@ -176,13 +176,13 @@ enum adios_class {
 
 /* The latency window: how much predicted device time may be in flight. */
 static const u64 adios_window_default[2] = {
-	16 * NSEC_PER_MSEC,		/* non-rotational */
+	24 * NSEC_PER_MSEC,		/* non-rotational */
 	22 * NSEC_PER_MSEC,		/* rotational */
 };
 
 /* How long a request that is nobody's immediate concern may be put off. */
 static const u64 adios_target_default[ADIOS_OPS] = {
-	[ADIOS_READ]	=    2ULL * NSEC_PER_MSEC,
+	[ADIOS_READ]	=    1ULL * NSEC_PER_MSEC,
 	[ADIOS_WRITE]	= 2000ULL * NSEC_PER_MSEC,
 	[ADIOS_DISCARD]	= 8000ULL * NSEC_PER_MSEC,
 	[ADIOS_OTHER]	= 0,
@@ -197,7 +197,7 @@ static const u64 adios_target_default[ADIOS_OPS] = {
  * lose.
  */
 #define ADIOS_CHARGE_ONE		1024
-#define ADIOS_READ_PRIORITY	15
+#define ADIOS_READ_PRIORITY	18
 
 static const u32 adios_prio_to_wmult[40] = {
  /* -20 */     88761,     71755,     56483,     46273,     36291,
@@ -1065,7 +1065,11 @@ static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx)
 	 * a whole window.
 	 */
 	window = ad->window;
-	if (f->cls == ADIOS_IDLE &&
+	if (f->cls != ADIOS_IDLE &&
+	    ad->nr_queued == f->queued &&
+	    ad->flight == f->flight)
+		window <<= 1;
+	else if (f->cls == ADIOS_IDLE &&
 	    (s64)(now - (rq->start_time_ns + ADIOS_AGING)) < 0) {
 		u64 busy = max(ad->last_busy[ADIOS_RT], ad->last_busy[ADIOS_BE]);
 
